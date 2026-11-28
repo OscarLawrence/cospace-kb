@@ -1,0 +1,10 @@
+[
+  {
+    "@type": "Class",
+    "@id": "Page",
+    "@key": { "@type": "Lexical", "@fields": ["slug"] },
+    "slug": "xsd:string",
+    "title": "xsd:string",
+    "body": "xsd:string"
+  }
+]
