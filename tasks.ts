@@ -1,12 +1,11 @@
 import { timingSafeEqual } from 'node:crypto';
-import { checked, db, DbError, documents, ensureSchema, pageResponse, read, requireRevision,
-	revisionOf, searchResponse, slug, stale, type Page } from './terminus';
+import { checked, db, DbError, documents, knowledge, pageResponse, read, requireRevision,
+	revisionOf, searchResponse, slug, stale, taskDocuments, type Page } from './terminus';
 
 const token = Bun.env.KB_TASK_TOKEN;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const branchRevision = /^branch:[a-z0-9]{1,128}$/;
-const repo = `${documents}/local/_commits`;
-const state = '/api/document/admin/knowledge_tasks';
+const repo = () => `${documents}/local/_commits`;
 const stateType = 'TaskRecord';
 const diffPageLimit = 500;
 const diffSnapshotBytes = 8 * 1024 * 1024;
@@ -46,17 +45,17 @@ async function retryCas<T>(action: () => Promise<T>): Promise<T> {
 
 type Ref = { name: string; head: string };
 async function refs(...names: string[]) {
-	const result = await read<Ref>({ ids: JSON.stringify(names.map(branchDoc)) }, repo);
+	const result = await read<Ref>({ ids: JSON.stringify(names.map(branchDoc)) }, repo());
 	return { heads: new Map(result.pages.map(doc => [doc.name, doc.head])), revision: requireRevision(result.revision) };
 }
 
 async function writeRefs(expected: string, message: string, ...updates: ReturnType<typeof branchRef>[]) {
-	await checked(await db(`${repo}?${new URLSearchParams({ create: 'true', author: 'cospace', message })}`, 'PUT', updates, expected));
+	await checked(await db(`${repo()}?${new URLSearchParams({ create: 'true', author: 'cospace', message })}`, 'PUT', updates, expected));
 }
 
 async function descendsFrom(head: string, base: string, expected: string) {
 	if (head === base) return true;
-	const response = await checked(await db('/api/woql/admin/knowledge/local/_commits', 'POST', { query: {
+	const response = await checked(await db(`/api/woql/${knowledge}/local/_commits`, 'POST', { query: {
 		'@type': 'Path', subject: { node: head }, object: { node: base },
 		pattern: { '@type': 'PathPlus', plus: { '@type': 'PathPredicate', predicate: 'parent' } },
 	} }, expected));
@@ -174,13 +173,6 @@ async function diff(name: string, origin: string, base: string, candidate: strin
 }
 
 type TaskDoc = { payload: string; version: number };
-export async function bootstrapTaskState() {
-	if (token) await ensureSchema('knowledge_tasks', 'Space task workflow state', stateType, [{
-		'@id': stateType, '@type': 'Class', '@key': { '@type': 'Lexical', '@fields': ['taskId'] },
-		taskId: 'xsd:string', version: 'xsd:integer', payload: 'xsd:string',
-	}]);
-}
-
 async function putTask(id: string, body: Record<string, unknown>) {
 	const { task, expectedVersion } = body;
 	if (!record(task) || typeof task.id !== 'string' || task.id.toLowerCase() !== id ||
@@ -192,9 +184,9 @@ async function putTask(id: string, body: Record<string, unknown>) {
 	if (Buffer.byteLength(payload) > 1024 * 1024) reject(413, 'Task record exceeds 1 MiB');
 	return retryCas(async () => {
 		const docId = `${stateType}/${id}`;
-		const result = await read<TaskDoc>({ id: docId }, state);
+		const result = await read<TaskDoc>({ id: docId }, taskDocuments);
 		if ((result.pages[0]?.version ?? null) !== expectedVersion) reject(409, 'Task version has changed');
-		await checked(await db(`${state}?create=true&author=cospace&message=Checkpoint+task`, 'PUT', {
+		await checked(await db(`${taskDocuments}?create=true&author=cospace&message=Checkpoint+task`, 'PUT', {
 			'@id': docId, '@type': stateType, taskId: id, version: task.version, payload,
 		}, requireRevision(result.revision)));
 		return { task };
@@ -217,7 +209,7 @@ export async function handleTasks(request: Request, url: URL, serializeWrite: <T
 		const [, , rawId, route, page, ...rest] = url.pathname.split('/');
 		if (rawId === undefined) {
 			if (method !== 'GET') return methodNotAllowed('GET');
-			const { pages } = await read<TaskDoc>({ type: stateType }, state);
+			const { pages } = await read<TaskDoc>({ type: stateType }, taskDocuments);
 			return Response.json({ tasks: pages.map(doc => JSON.parse(doc.payload)) });
 		}
 		if (rawId === 'base' && route === undefined) {
@@ -234,7 +226,7 @@ export async function handleTasks(request: Request, url: URL, serializeWrite: <T
 				return Response.json(await serializeWrite(() => putTask(id, body)));
 			}
 			if (method !== 'GET') return methodNotAllowed('GET, PUT');
-			const { pages } = await read<TaskDoc>({ id: `${stateType}/${id}` }, state);
+			const { pages } = await read<TaskDoc>({ id: `${stateType}/${id}` }, taskDocuments);
 			if (!pages[0]) reject(404, 'Task not found');
 			return Response.json({ task: JSON.parse(pages[0].payload) });
 		}

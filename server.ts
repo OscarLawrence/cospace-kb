@@ -1,6 +1,6 @@
 import { timingSafeEqual } from 'node:crypto';
-import { checked, db, documents, ensureSchema, operatorAuthorization, pageResponse, read, searchResponse, slug } from './terminus';
-import { bootstrapTaskState, handleTasks } from './tasks';
+import { checked, db, documents, operatorAuthorization, pageResponse, read, searchResponse, slug, useProvisionedDatabases } from './terminus';
+import { handleTasks } from './tasks';
 
 const port = Number(Bun.env.KB_PORT ?? 3100);
 const operatorPages = '/internal/operator/pages/';
@@ -14,13 +14,7 @@ function serializeWrite<T>(run: () => Promise<T>): Promise<T> {
 }
 
 async function bootstrap() {
-	for (let attempt = 0; ; attempt++) {
-		const ready = await db('/api/info').then(r => r.ok, () => false);
-		if (ready) break;
-		if (attempt >= 45) throw new Error('TerminusDB did not become ready');
-		await Bun.sleep(1000);
-	}
-	await ensureSchema('knowledge', 'Space knowledge', 'Page', await Bun.file(new URL('./schema.json', import.meta.url)).json());
+	await useProvisionedDatabases();
 	const result = await read({ id: 'Page/home' });
 	if (!result.pages.length) {
 		const name = Bun.env.SPACE_NAME ?? 'this space';
@@ -29,7 +23,6 @@ async function bootstrap() {
 			body: `# ${name}\n\nThis is the entry point for the space. Use KB search to find its documentation and decisions.`,
 		}));
 	}
-	await bootstrapTaskState();
 }
 
 if (Bun.argv[2] === 'put') {

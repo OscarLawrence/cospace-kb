@@ -2,8 +2,9 @@ import { expect, test } from 'bun:test';
 
 const image = 'terminusdb/terminusdb-server@sha256:185b24a83c4ff2ccb0a2e8eae9da953ff88d22ad79bf9d19942dd758d87612fd';
 const password = 'workflow-integration-db';
+const servicePassword = 'workflow-integration-service';
 const token = 'workflow-integration-token';
-const documents = '/api/document/admin/knowledge';
+const spaceOrg = 'space-integration';
 const docker = (...args: string[]) => {
 	const result = Bun.spawnSync(['docker', ...args]);
 	if (result.exitCode !== 0) throw new Error(result.stderr.toString());
@@ -18,7 +19,8 @@ async function waitFor(url: string) {
 	throw new Error(`Not ready: ${url}`);
 }
 
-test.skipIf(Bun.env.KB_TEST_DOCKER !== '1')('Genesis tasks on pinned TerminusDB: exact diffs, branch CAS, landing, and recovery', async () => {
+for (const org of [spaceOrg, 'admin']) test.skipIf(Bun.env.KB_TEST_DOCKER !== '1')(`Genesis tasks and DB access boundary on pinned TerminusDB (${org})`, async () => {
+	const documents = `/api/document/${org}/knowledge`;
 	const container = docker('run', '-d', '-e', `TERMINUSDB_ADMIN_PASS=${password}`, '-p', '127.0.0.1::6363', image);
 	const address = () => `http://${docker('port', container, '6363/tcp')}`;
 	let upstream = address();
@@ -27,6 +29,8 @@ test.skipIf(Bun.env.KB_TEST_DOCKER !== '1')('Genesis tasks on pinned TerminusDB:
 	let dropLandResponse = false;
 	// Pause the merge after validation, just before its repository CAS, to move a ref out of band.
 	const proxy = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(request) {
+		// Reject any accidental use of the bootstrap identity by the KB process.
+		expect(request.headers.get('authorization')).toBe(`Basic ${btoa(`cospace-kb:${servicePassword}`)}`);
 		const url = new URL(request.url);
 		if (request.method === 'PUT' && url.searchParams.get('message') === 'Land reviewed task') {
 			const hook = beforeLand;
@@ -55,7 +59,14 @@ test.skipIf(Bun.env.KB_TEST_DOCKER !== '1')('Genesis tasks on pinned TerminusDB:
 	const port = listen.port!;
 	listen.stop(true);
 	const kbUrl = `http://127.0.0.1:${port}`;
-	const env = { ...Bun.env, KB_PORT: String(port), TERMINUS_URL: proxy.url.href, TERMINUS_PASSWORD: password, KB_TASK_TOKEN: token };
+	const env = { ...Bun.env, KB_PORT: String(port), TERMINUS_URL: proxy.url.href, TERMINUS_SPACE_ORG: spaceOrg,
+		TERMINUS_PASSWORD: servicePassword, TERMINUS_ADMIN_PASSWORD: undefined, KB_TASK_TOKEN: token };
+	const provision = async () => {
+		const bootstrap = Bun.spawn([process.execPath, 'bootstrap.ts'], { cwd: import.meta.dir, stdout: 'pipe', stderr: 'pipe',
+			env: { ...env, TERMINUS_URL: upstream, TERMINUS_ADMIN_PASSWORD: password } });
+		const [code, stdout, stderr] = await Promise.all([bootstrap.exited, new Response(bootstrap.stdout).text(), new Response(bootstrap.stderr).text()]);
+		return { code, output: stdout + stderr };
+	};
 	const start = (taskToken: string) => Bun.spawn([process.execPath, 'server.ts'], {
 		cwd: import.meta.dir, env: { ...env, KB_TASK_TOKEN: taskToken }, stdout: 'inherit', stderr: 'inherit',
 	});
@@ -79,6 +90,14 @@ test.skipIf(Bun.env.KB_TEST_DOCKER !== '1')('Genesis tasks on pinned TerminusDB:
 	const receipt = (id: string, base: string, candidate: string) => `${path(id)}/merge?${new URLSearchParams({ base, candidate })}`;
 	const diff = (id: string, base: string, candidate: string) => `${path(id)}/diff?${new URLSearchParams({ base, candidate })}`;
 	const dbAuth = { Authorization: `Basic ${btoa(`admin:${password}`)}`, 'content-type': 'application/json' };
+	const fixture = async (path: string, method = 'GET', body?: unknown, scoped = false, status = 200) => {
+		const response = await fetch(upstream + path, { method, headers: scoped ? { ...dbAuth,
+			Authorization: `Basic ${btoa(`cospace-kb:${servicePassword}`)}` } : dbAuth,
+		body: body === undefined ? undefined : JSON.stringify(body) });
+		const text = await response.text();
+		expect({ status: response.status, error: response.status !== status && text }).toEqual({ status, error: false });
+		return { data: text ? JSON.parse(text) : null, revision: response.headers.get('terminusdb-data-version') };
+	};
 	const outOfBandWrite = (branch: string, slug: string, title: string) => fetch(
 		upstream + `${documents}/local/branch/${branch}?create=true&author=test&message=Race`, {
 			method: 'PUT', headers: dbAuth,
@@ -87,6 +106,47 @@ test.skipIf(Bun.env.KB_TEST_DOCKER !== '1')('Genesis tasks on pinned TerminusDB:
 
 	try {
 		await waitFor(upstream + '/api/ok');
+		const schema = await Bun.file(new URL('./schema.json', import.meta.url)).json();
+		const commit = '?author=fixture&message=Fixture';
+		const page = (slug: string) => ({ '@type': 'Page', slug, title: slug, body: `# ${slug}` });
+		const seedDb = async (path: string) => {
+			await fixture(`/api/db/${path}`, 'POST', { label: 'Fixture' });
+			await fixture(`/api/document/${path}${commit}&graph_type=schema`, 'POST', schema);
+		};
+		const legacyId = crypto.randomUUID();
+		const legacyTask = { id: legacyId, version: 3, phase: 'pre-existing' };
+		let legacyRevision: string | null = null;
+		if (org === 'admin') {
+			await seedDb('admin/knowledge');
+			legacyRevision = (await fixture(documents + commit, 'POST', page('home'))).revision;
+			await fixture(`/api/branch/admin/knowledge/local/branch/task-${legacyId}`, 'POST', { origin: 'admin/knowledge/local/branch/main' });
+			await fixture('/api/db/admin/knowledge_tasks', 'POST', { label: 'Existing task records' });
+			const state = '/api/document/admin/knowledge_tasks';
+			await fixture(state + commit + '&graph_type=schema', 'POST', { '@id': 'TaskRecord', '@type': 'Class',
+				'@key': { '@type': 'Lexical', '@fields': ['taskId'] }, taskId: 'xsd:string', version: 'xsd:integer', payload: 'xsd:string' });
+			await fixture(state + commit, 'POST', { '@type': 'TaskRecord', taskId: legacyId, version: 3, payload: JSON.stringify(legacyTask) });
+		}
+		expect(await provision()).toEqual({ code: 0, output: expect.stringContaining(`(${org})`) });
+		const foreignOrg = 'space-foreign';
+		await fixture(`/api/organizations/${foreignOrg}`, 'POST', {});
+		for (const target of [`${foreignOrg}/knowledge`, `${org}/unrelated`]) {
+			await seedDb(target);
+			const foreign = `/api/document/${target}`;
+			await fixture(foreign + commit, 'POST', page('private-control'));
+			const readPath = `${foreign}?id=Page/private-control&as_list=true`;
+			expect((await fixture(readPath)).data).toEqual([expect.objectContaining({ title: 'private-control' })]);
+			await fixture(readPath, 'GET', undefined, true, 403);
+			const writePath = `${foreign}${commit}&create=true`;
+			const update = { ...page('private-control'), title: 'updated' };
+			await fixture(writePath, 'PUT', update, true, 403);
+			expect((await fixture(readPath)).data[0].title).toBe('private-control');
+			await fixture(writePath, 'PUT', update); // Same request succeeds with admin credentials.
+		}
+		await fixture(`/api/db/${org}/runtime-created`, 'POST', { label: 'Forbidden' }, true, 403);
+		await fixture(`/api/db/${org}/knowledge`, 'DELETE', undefined, true, 403);
+		await fixture('/api/users', 'GET', undefined, true, 403);
+		await fixture(documents + commit + '&graph_type=schema', 'PUT', { ...schema.at(-1), '@documentation': { '@comment': 'No runtime schema writes' } }, true, 403);
+		await fixture(`/api/document/${org}/knowledge_tasks/local/_commits?as_list=true`, 'GET', undefined, true, 403);
 		child = start('');
 		await waitFor(kbUrl + '/health');
 		expect((await call('/tasks/base')).status).toBe(503);
@@ -94,6 +154,13 @@ test.skipIf(Bun.env.KB_TEST_DOCKER !== '1')('Genesis tasks on pinned TerminusDB:
 		await stop();
 		child = start(token);
 		await waitFor(kbUrl + '/health');
+		if (legacyRevision) {
+			expect(await request('/pages/home')).toMatchObject({ page: { title: 'home' }, revision: legacyRevision });
+			expect(await request(`${path(legacyId)}/branch`)).toEqual({ revision: legacyRevision });
+			expect(await request(path(legacyId))).toEqual({ task: legacyTask });
+			const dbs = (await fixture('/api/db?verbose=true')).data;
+			expect(dbs.some((db: { path: string }) => db.path.startsWith(`${spaceOrg}/`))).toBe(false);
+		}
 		const id = crypto.randomUUID();
 		const other = crypto.randomUUID();
 		for (const [route, method] of [['/tasks', 'GET'], ['/tasks/base', 'GET'], [path(id), 'PUT'], [`${path(id)}/merge`, 'POST']]) {
@@ -111,7 +178,9 @@ test.skipIf(Bun.env.KB_TEST_DOCKER !== '1')('Genesis tasks on pinned TerminusDB:
 		const updates = await Promise.all(['one', 'two'].map(phase => call(path(id), 'PUT', { task: { ...task, version: 2, phase }, expectedVersion: 1 })));
 		expect(updates.map(r => r.status).sort()).toEqual([200, 409]);
 		const saved = await updates.find(r => r.ok)!.json();
-		expect(await request('/tasks')).toEqual({ tasks: [saved.task] });
+		const { tasks: records } = await request('/tasks');
+		expect(records).toEqual(expect.arrayContaining(legacyRevision ? [saved.task, legacyTask] : [saved.task]));
+		expect(records).toHaveLength(legacyRevision ? 2 : 1);
 		expect(await request('/tasks/base')).toEqual({ revision: base });
 		const writes = await Promise.all(['First review draft', 'Second review draft'].map(title => put(id, 'review', base, title)));
 		expect(writes.map(r => r.status).sort()).toEqual([200, 409]);
@@ -157,6 +226,7 @@ test.skipIf(Bun.env.KB_TEST_DOCKER !== '1')('Genesis tasks on pinned TerminusDB:
 		docker('restart', container);
 		upstream = address();
 		await waitFor(upstream + '/api/ok');
+		expect(await provision()).toEqual({ code: 0, output: expect.stringContaining(`(${org})`) });
 		child = start(token);
 		await waitFor(kbUrl + '/health');
 		expect(await request(path(id))).toEqual(saved);
@@ -228,6 +298,12 @@ test.skipIf(Bun.env.KB_TEST_DOCKER !== '1')('Genesis tasks on pinned TerminusDB:
 		await insertPages(byteLimitId, 22, 'batch-one', largeBody);
 		const oversized = await insertPages(byteLimitId, 22, 'batch-two', largeBody);
 		expect(await request(diff(byteLimitId, limitBase, oversized), 'GET', undefined, 413)).toEqual({ error: 'Page snapshot exceeds 8 MiB' });
+		if (org === 'admin') {
+			await stop();
+			await fixture(`/api/organizations/${spaceOrg}`, 'POST', {});
+			await fixture(`/api/db/${spaceOrg}/knowledge_tasks`, 'POST', { label: 'Ambiguous fixture' });
+			expect(await provision()).toEqual({ code: 1, output: expect.stringContaining('Both legacy and space KB databases exist') });
+		}
 	} finally {
 		await stop();
 		proxy.stop(true);
