@@ -1,25 +1,16 @@
-const base = Bun.env.TERMINUS_URL;
-const password = Bun.env.TERMINUS_PASSWORD;
-if (!base || !password) throw new Error('TERMINUS_URL and TERMINUS_PASSWORD are required');
-const documents = '/api/document/admin/knowledge';
-const schema = await Bun.file(new URL('./schema.json', import.meta.url)).json();
-const slug = /^[a-z][a-z0-9-]{0,63}$/;
+import { timingSafeEqual } from 'node:crypto';
+import { checked, db, documents, ensureSchema, operatorAuthorization, pageResponse, read, searchResponse, slug } from './terminus';
+import { bootstrapTaskState, handleTasks } from './tasks';
 
-async function db(path: string, method = 'GET', body?: unknown) {
-	return fetch(new URL(path, base), { method, redirect: 'error', signal: AbortSignal.timeout(5000),
-		headers: { authorization: `Basic ${btoa(`admin:${password}`)}`, 'content-type': 'application/json' },
-		body: body === undefined ? undefined : JSON.stringify(body) });
-}
-
-async function checked(response: Response) {
-	if (!response.ok) throw new Error(`TerminusDB HTTP ${response.status}: ${(await response.text()).slice(0, 1000)}`);
-	return response;
-}
-
-async function read(query: Record<string, string>) {
-	const response = await checked(await db(`${documents}?${new URLSearchParams({ as_list: 'true', ...query })}`));
-	return { pages: await response.json() as { slug: string; title: string; body: string }[],
-		revision: response.headers.get('terminusdb-data-version') };
+const port = Number(Bun.env.KB_PORT ?? 3100);
+const operatorPages = '/internal/operator/pages/';
+let writeTail = Promise.resolve();
+function serializeWrite<T>(run: () => Promise<T>): Promise<T> {
+	// The pinned TerminusDB can acknowledge concurrent transactions with the same expected revision.
+	// One KB process is the writer for its database; include legacy operator edits in that queue.
+	const result = writeTail.then(run);
+	writeTail = result.then(() => undefined, () => undefined);
+	return result;
 }
 
 async function bootstrap() {
@@ -29,13 +20,7 @@ async function bootstrap() {
 		if (attempt >= 45) throw new Error('TerminusDB did not become ready');
 		await Bun.sleep(1000);
 	}
-	const exists = await db(`${documents}?graph_type=schema&as_list=true`);
-	if (exists.status === 404) await checked(await db('/api/db/admin/knowledge', 'POST', { label: 'Space knowledge', schema: true }));
-	else await checked(exists);
-	const schemaDocs = await (await checked(await db(`${documents}?graph_type=schema&as_list=true`))).json();
-	if (!Array.isArray(schemaDocs) || !schemaDocs.some(doc => doc['@id'] === 'Page')) {
-		await checked(await db(`${documents}?graph_type=schema&author=cospace&message=Initialize+Page+schema`, 'POST', schema));
-	}
+	await ensureSchema('knowledge', 'Space knowledge', 'Page', await Bun.file(new URL('./schema.json', import.meta.url)).json());
 	const result = await read({ id: 'Page/home' });
 	if (!result.pages.length) {
 		const name = Bun.env.SPACE_NAME ?? 'this space';
@@ -44,6 +29,7 @@ async function bootstrap() {
 			body: `# ${name}\n\nThis is the entry point for the space. Use KB search to find its documentation and decisions.`,
 		}));
 	}
+	await bootstrapTaskState();
 }
 
 if (Bun.argv[2] === 'put') {
@@ -51,31 +37,41 @@ if (Bun.argv[2] === 'put') {
 	if (!id || !slug.test(id) || !title?.trim() || title.length > 200) throw new Error('Expected a page slug and a title (up to 200 characters)');
 	const body = await Bun.stdin.text();
 	if (!body.trim() || body.length > 64 * 1024) throw new Error('Expected Markdown on stdin (up to 64 Ki characters)');
-	await checked(await db(`${documents}?author=operator&message=${encodeURIComponent(`Update ${id}`)}&create=true`, 'PUT', {
-		'@id': `Page/${id}`, '@type': 'Page', slug: id, title, body,
-	}));
+	const response = await fetch(`http://127.0.0.1:${port}${operatorPages}${id}`, { method: 'PUT', redirect: 'error',
+		headers: { authorization: operatorAuthorization, 'content-type': 'application/json' }, body: JSON.stringify({ title, body }) });
+	if (!response.ok) throw new Error(`KB operator page write failed (HTTP ${response.status})`);
 } else {
 	await bootstrap();
-	Bun.serve({ port: 3100, hostname: '0.0.0.0', async fetch(request) {
+	Bun.serve({ port, hostname: '0.0.0.0', async fetch(request, server) {
 		const url = new URL(request.url);
-		if (request.method !== 'GET') return new Response('Method not allowed', { status: 405 });
-		if (url.pathname === '/health') return Response.json({ status: 'ok' });
 		try {
-			if (url.pathname.startsWith('/pages/')) {
-				const id = url.pathname.slice('/pages/'.length);
-				if (!slug.test(id)) return Response.json({ error: 'Invalid page slug' }, { status: 400 });
-				const result = await read({ id: `Page/${id}` });
-				return result.pages[0] ? Response.json({ page: result.pages[0], revision: result.revision }) : Response.json({ error: 'Page not found' }, { status: 404 });
+			if (url.pathname.startsWith(operatorPages) && request.method === 'PUT') {
+				const actual = Buffer.from(request.headers.get('authorization') ?? '');
+				const expected = Buffer.from(operatorAuthorization);
+				if (server.requestIP(request)?.address !== '127.0.0.1' || actual.length !== expected.length || !timingSafeEqual(actual, expected)) {
+					return new Response('Not found', { status: 404 });
+				}
+				if (Bun.env.KB_TASKS_REQUIRE_REVIEW === '1') {
+					return Response.json({ error: 'Update KB main through a reviewed task merge' }, { status: 409 });
+				}
+				const id = url.pathname.slice(operatorPages.length);
+				const { title, body } = await request.json().catch(() => undefined) ?? {};
+				if (!slug.test(id) || typeof title !== 'string' || !title.trim() || title.length > 200 ||
+					typeof body !== 'string' || !body.trim() || body.length > 64 * 1024) return new Response('Invalid page', { status: 400 });
+				return await serializeWrite(async () => {
+					await checked(await db(`${documents}?author=operator&message=${encodeURIComponent(`Update ${id}`)}&create=true`, 'PUT', {
+						'@id': `Page/${id}`, '@type': 'Page', slug: id, title, body,
+					}));
+					return new Response(null, { status: 204 });
+				});
 			}
-			if (url.pathname === '/search') {
-				const query = url.searchParams.get('q')?.trim().toLowerCase() ?? '';
-				if (query.length > 200) return Response.json({ error: 'Query is too long' }, { status: 400 });
-				// MVP: scan a bounded number of pages; a larger KB needs an index.
-				const { pages, revision } = await read({ type: 'Page', count: '501' });
-				return Response.json({ matches: pages.slice(0, 500).filter(page =>
-					`${page.slug}\n${page.title}\n${page.body}`.toLowerCase().includes(query)).slice(0, 20)
-					.map(({ slug, title }) => ({ slug, title })), revision, scanLimited: pages.length > 500 });
+			if (url.pathname === '/tasks' || url.pathname.startsWith('/tasks/')) {
+				return await handleTasks(request, url, serializeWrite);
 			}
+			if (request.method !== 'GET') return new Response('Method not allowed', { status: 405 });
+			if (url.pathname === '/health') return Response.json({ status: 'ok' });
+			if (url.pathname.startsWith('/pages/')) return await pageResponse(url.pathname.slice('/pages/'.length));
+			if (url.pathname === '/search') return await searchResponse(url);
 			return new Response('Not found', { status: 404 });
 		} catch (error) {
 			console.error(error instanceof Error ? error.message : error);
